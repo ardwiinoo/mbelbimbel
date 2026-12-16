@@ -1,57 +1,160 @@
 name: Deploy
 
+# Alur: push ke main -> build (typecheck + image tanpa rahasia) -> deploy ke server lewat SSH.
+# Rahasia runtime: Infisical -> job deploy -> SSH stdin -> file tmpfs di server. Tidak pernah masuk image/log/git.
+# "Run workflow" (workflow_dispatch) selalu membangun ulang image dan memasang ulang rahasia.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+# Satu deploy sekaligus; deploy yang sedang berjalan tidak dibatalkan.
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: deploy-production
   cancel-in-progress: false
 
+# Default kosong; tiap job meminta seperlunya.
+permissions: {}
+
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Set image name (huruf kecil, wajib untuk GHCR)
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@v3
+      # pnpm/action-setup v6.1.1 (versi pnpm dari "packageManager" di package.json)
+      - uses: pnpm/action-setup@9bbca1e9dc2902adb87e8780fe5c98796985a62d
 
-      - uses: docker/login-action@v3
+      # actions/setup-node v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Hanya typecheck; tes lama sengaja tidak dijalankan di pipeline (test:authz dijalankan manual sebelum rilis).
+      - run: pnpm run typecheck
+
+      # docker/setup-buildx-action v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+
+      # docker/login-action v4.8.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      # docker/build-push-action v7.4.0. Image tanpa rahasia; hanya build-arg publik NEXT_PUBLIC_*. Tag hanya sha.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
           push: true
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
           build-args: |
             NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=min
 
-      - name: Deploy ke VPS
-        uses: appleboy/ssh-action@v1
+      # Pemindaian kerentanan: mode lapor saja dulu (exit-code 0), belum menggagalkan build.
+      # aquasecurity/trivy-action v0.36.0
+      - uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script_stop: true
-          script: |
-            cd "${{ vars.APP_DIR }}"
-            export IMAGE_TAG="${{ github.sha }}"
-            docker compose pull
-            docker compose up -d
-            # bersihkan image lama yang tidak terpakai dan berumur > 7 hari (rollback 7 hari tetap aman)
-            docker image prune -af --filter "until=168h"
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
+
+  deploy:
+    needs: build
+    # Hanya dari main (termasuk workflow_dispatch yang dijalankan di main)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # OIDC ke Infisical (token berumur pendek, tanpa credential tersimpan)
+    steps:
+      # actions/checkout v7.0.1 (dibutuhkan mode file milik secrets-action)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # Ambil rahasia environment prod project bimbel dari Infisical lewat OIDC.
+      # Diekspor ke FILE di folder sementara runner (bukan env var: kita tidak boleh menjalankan env/printenv).
+      # Infisical/secrets-action v1.0.18
+      - name: Ambil rahasia dari Infisical
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d
+        with:
+          method: oidc
+          identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
+          domain: ${{ vars.INFISICAL_DOMAIN || 'https://app.infisical.com' }}
+          project-slug: bimbel
+          env-slug: prod
+          export-type: file
+          file-output-path: ${{ runner.temp }}/app.env
+
+      - name: Validasi format rahasia dan daftarkan mask
+        env:
+          APP_ENV_FILE: ${{ runner.temp }}/app.env
+        run: |
+          set +x
+          set -eu
+          umask 077
+          # Tiap baris harus KEY=VALUE satu baris. Nilai tidak pernah dicetak, hanya nomor baris bila salah.
+          n=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n+1))
+            case "$line" in ''|'#'*) continue ;; esac
+            case "$line" in
+              [A-Za-z_]*=*) ;;
+              *) echo "Baris $n bukan format KEY=VALUE (nilai multi-baris tidak didukung)"; exit 1 ;;
+            esac
+            v="${line#*=}"
+            v="${v#\"}"; v="${v%\"}"
+            [ -n "$v" ] && echo "::add-mask::$v"
+          done < "$APP_ENV_FILE"
+          grep -q '^DATABASE_URL=' "$APP_ENV_FILE" || { echo "DATABASE_URL tidak ada di Infisical (env prod)"; exit 1; }
+
+      - name: Deploy ke server (rahasia dialirkan lewat SSH stdin)
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          APP_ENV_FILE: ${{ runner.temp }}/app.env
+          KEY_FILE: ${{ runner.temp }}/deploy_key
+          KNOWN_HOSTS_FILE: ${{ runner.temp }}/known_hosts
+        run: |
+          set +x
+          set -eu
+          umask 077
+          # Kunci privat dan file host key dihapus apa pun hasilnya.
+          trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS_FILE" "$APP_ENV_FILE"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$KEY_FILE"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
+          chmod 600 "$KEY_FILE"
+          # Host key harus sudah terpasang di vars.DEPLOY_KNOWN_HOSTS: tanpa ssh-keyscan, tanpa StrictHostKeyChecking=no.
+          # Server memeriksa kesehatan dan rollback sendiri; exit code ssh menentukan sukses/gagal job.
+          ssh -i "$KEY_FILE" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
+            "deployer@${DEPLOY_HOST}" "deploy bimbel ${GITHUB_SHA}" < "$APP_ENV_FILE"
+
+      # Berjaga-jaga bila langkah di atas dilewati/gagal sebelum trap terpasang.
+      - name: Bersihkan file sementara
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts" "$RUNNER_TEMP/app.env"

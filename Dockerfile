@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-# Template Next.js (output: 'standalone'). Build dilakukan di GitHub Actions, bukan di VPS.
+# Next.js (output: 'standalone'). Build dilakukan di GitHub Actions, bukan di server.
+# Image ini PUBLIK: tanpa rahasia apa pun (hanya build-arg publik NEXT_PUBLIC_*). Rahasia runtime masuk saat
+# container dijalankan lewat file /run/secrets/app.env (lihat deploy/docker-compose.server.yml).
 
 FROM node:22-alpine AS base
 
@@ -21,8 +23,8 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Variabel NEXT_PUBLIC_* ditanam saat build. Tambahkan yang kamu butuhkan di sini
-# DAN di bagian build-args pada .github/workflows/deploy.yml.
+# Variabel NEXT_PUBLIC_* ditanam saat build (bersifat publik). Tambahkan yang dibutuhkan di sini
+# DAN di build-args pada .github/workflows/deploy.yml. Jangan menaruh rahasia sebagai ARG/ENV.
 ARG NEXT_PUBLIC_SITE_URL=""
 ENV NEXT_PUBLIC_SITE_URL=$NEXT_PUBLIC_SITE_URL
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -47,10 +49,11 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
-# Folder file upload (UPLOAD_DIR). Di VPS di-mount dari host lewat docker-compose:
-#   /srv/files/${APP_NAME}:/app/uploads  → folder host harus milik uid 1001.
-RUN mkdir -p /app/uploads && chown nextjs:nodejs /app/uploads
+# Satu-satunya tempat tulis selain /tmp: UPLOAD_DIR (di server di-mount sebagai volume, harus milik uid 1001)
+# dan cache Next di /app/.next/cache (di server berupa tmpfs). Filesystem lain read-only.
+RUN mkdir -p /app/uploads /app/.next/cache && chown nextjs:nodejs /app/uploads /app/.next/cache
 
 USER nextjs
 EXPOSE 3000
+# Compose di server menimpa CMD menjadi: node --env-file=/run/secrets/app.env server.js
 CMD ["node", "server.js"]

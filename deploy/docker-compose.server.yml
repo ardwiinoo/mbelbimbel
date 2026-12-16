@@ -1,0 +1,45 @@
+# Compose REFERENSI untuk server (core-01). Bukan untuk dijalankan di laptop (pakai docker-compose.dev.yml).
+#
+# CATATAN: prompt tugas menyebut "salinan referensi dari server" tetapi isinya tidak ikut terlampir, jadi berkas ini
+# disusun dari aturan di prompt. Samakan dengan compose asli di server sebelum dipakai sebagai acuan tetap
+# (terutama nama jaringan, jalur folder rahasia tmpfs, dan jalur volume upload).
+#
+# Tidak ada file .env di server dan tidak ada env_file di sini. Rahasia runtime masuk lewat file tmpfs
+# yang ditulis perintah `deploy` di server dari SSH stdin, lalu dipasang read-only ke container.
+
+services:
+  web:
+    image: ${IMAGE}:${IMAGE_TAG}
+    container_name: ${APP_NAME:-bimbel}
+    restart: unless-stopped
+    # Menimpa CMD image; nilai rahasia dibaca dari file, bukan dari environment container.
+    command: ["node", "--env-file=/run/secrets/app.env", "server.js"]
+    user: "1001:1001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /app/.next/cache:uid=1001,gid=1001,size=128m
+    volumes:
+      # Satu-satunya jalur tulis permanen (UPLOAD_DIR=/app/uploads). Folder host harus milik uid 1001.
+      - /srv/files/${APP_NAME:-bimbel}:/app/uploads
+      # File tmpfs berisi rahasia (ditulis perintah deploy). Jalur host disesuaikan dengan server.
+      - ${APP_ENV_FILE}:/run/secrets/app.env:ro
+    ports:
+      - "127.0.0.1:${APP_PORT:-3001}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    networks:
+      - appnet
+    mem_limit: 512m
+
+networks:
+  appnet:
+    external: true
