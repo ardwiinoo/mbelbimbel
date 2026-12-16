@@ -100,7 +100,7 @@ jobs:
           method: oidc
           identity-id: ${{ vars.INFISICAL_IDENTITY_ID }}
           domain: ${{ vars.INFISICAL_DOMAIN || 'https://app.infisical.com' }}
-          project-slug: bimbel
+          project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
           env-slug: prod
           export-type: file
           file-output-path: ${{ runner.temp }}/app.env
