@@ -103,7 +103,7 @@ jobs:
           project-slug: ${{ vars.INFISICAL_PROJECT_SLUG }}
           env-slug: prod
           export-type: file
-          file-output-path: ${{ runner.temp }}/app.env
+          file-output-path: ../../_temp/app.env
 
       - name: Validasi format rahasia dan daftarkan mask
         env:
