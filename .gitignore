@@ -47,3 +47,8 @@ PRD Sistem Manajemen & Invoice Bimbel (PWA).md
 
 # Catatan pribadi lokal (akun login demo) - jangan di-push
 AKUN-LOGIN-LOCAL.md
+
+# Dokumen & prompt internal (PRD, revisi klien, prompt agen, panduan deploy) - jangan di-push
+/docs/
+PROMPT-*.md
+revisi-*.md
